@@ -104,8 +104,9 @@ def _parse_pct_str(s: str) -> Optional[float]:
 # ---------------------------------------------------------------------------
 
 _TE_DESC_RE = re.compile(
-    r"\b(?:to|at)\s+([\d,]+(?:\.\d+)?)\s+(.+?)\s+on\s+([A-Z][a-z]+ \d{1,2}, \d{4}),"
-    r"\s+(up|down)\s+([\d.]+)%\s+from the previous day",
+    r"\b(?:to|at)\s+([\d,]+(?:\.\d+)?)\s+(.+?)\s+on\s+([A-Z][a-z]+ \d{1,2}, \d{4})"
+    # วันที่ราคาไม่เปลี่ยน TE เขียนว่า "traded flat at X on <date>." ไม่มีวลี % รายวัน
+    r"(?:,\s+(up|down)\s+([\d.]+)%\s+from the previous day)?",
 )
 _TE_MONTH_RE = re.compile(
     r"Over the past month,.*?\bhas\s+(risen|fallen|increased|decreased|climbed|dropped|declined|gained|lost)"
@@ -133,7 +134,12 @@ def _fetch_te_page(key: str) -> dict:
             raise ValueError(f"รูปแบบหน้าเว็บเปลี่ยน อ่าน description ไม่ได้: {desc[:120]!r}")
 
         price = float(m.group(1).replace(",", ""))
-        day_pct = float(m.group(5)) * (-1 if m.group(4) == "down" else 1)
+        if m.group(4):
+            day_pct = float(m.group(5)) * (-1 if m.group(4) == "down" else 1)
+        elif re.search(r"\b(?:flat|unchanged|steady)\b", desc[: m.start() + 1], re.I):
+            day_pct = 0.0
+        else:
+            day_pct = None
         try:
             date_str = datetime.strptime(m.group(3), "%B %d, %Y").strftime("%b/%d")
         except ValueError:
