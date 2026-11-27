@@ -1,12 +1,14 @@
 """
 Commodity MCP Server
-Provides real-time commodity prices scraped from Trading Economics + Yahoo Finance (BTC).
+Provides commodity prices scraped from Trading Economics (single-commodity pages),
+Drewry (WCI) and Yahoo Finance (BTC).
 
 Commodities: Gold, BTC, Oil (WTI), Palm Oil, Sugar, Rubber, Coal,
              BDI (Baltic Dry Index), World Container Index, Containerized Freight Index
 """
 from __future__ import annotations
 
+import html
 import re
 import time
 from datetime import datetime
@@ -23,7 +25,7 @@ mcp = FastMCP(
         "Get real-time commodity prices and shipping rates. "
         "Commodities: Gold, BTC, Oil (WTI), Palm Oil, Sugar, Rubber, Coal. "
         "Shipping: BDI (Baltic Dry Index), World Container Index (WCI), Containerized Freight Index (CCFI). "
-        "Data sourced from Trading Economics (scraping) and Yahoo Finance (BTC). "
+        "Data sourced from Trading Economics (scraping), Drewry (WCI) and Yahoo Finance (BTC). "
         "Tools: get_commodity_prices (all), get_commodity_price (single by key)."
     ),
 )
@@ -37,20 +39,27 @@ COMMODITY_ORDER = [
     "bdi", "wci", "ccfi",
 ]
 
-# Commodities scraped from tradingeconomics.com/commodities (one request)
+# แต่ละตัวดึงจากหน้าเดี่ยวของ Trading Economics (/commodity/<slug>)
+# หมายเหตุ (27/11/2026): หน้ารวม /commodities ไม่มีตารางราคาใน HTML แล้ว
+# (โหลดผ่าน JS ที่มี AWS WAF challenge) จึงเลิกใช้หน้ารวม
+# หน้าเดี่ยวยังมีราคา/วันที่/day%/month% อยู่ใน meta description แต่ไม่มี week%
 TE_COMMODITIES = {
-    "gold":    {"keyword": "Gold",                    "exact_start": True,  "name": "ทอง (Gold)"},
-    "oil":     {"keyword": "Crude Oil",               "exact_start": True,  "name": "น้ำมัน WTI (Crude Oil)"},
-    "sugar":   {"keyword": "Sugar",                   "exact_start": True,  "name": "น้ำตาล (Sugar)"},
-    "coal":    {"keyword": "Coal",                    "exact_start": True,  "name": "ถ่านหิน (Coal)"},
-    "palmoil": {"keyword": "Palm Oil",                "exact_start": False, "name": "น้ำมันปาล์ม (Palm Oil)"},
-    "rubber":  {"keyword": "Rubber",                  "exact_start": True,  "name": "ยางพารา (Rubber)"},
-    "wci":     {"keyword": "World Container Index",   "exact_start": True,  "name": "ค่าระวาง Container WCI",  "unit": "USD"},
-    "ccfi":    {"keyword": "Containerized Freight",   "exact_start": True,  "name": "ดัชนีระวางเรือ CCFI",    "unit": "Points"},
+    "gold":    {"slug": "gold",                        "name": "ทอง (Gold)"},
+    "oil":     {"slug": "crude-oil",                   "name": "น้ำมัน WTI (Crude Oil)"},
+    "sugar":   {"slug": "sugar",                       "name": "น้ำตาล (Sugar)"},
+    "coal":    {"slug": "coal",                        "name": "ถ่านหิน (Coal)"},
+    "palmoil": {"slug": "palm-oil",                    "name": "น้ำมันปาล์ม (Palm Oil)"},
+    "rubber":  {"slug": "rubber",                      "name": "ยางพารา (Rubber)"},
+    "bdi":     {"slug": "baltic",                      "name": "ค่าระวางเรือ BDI (Baltic Dry Index)"},
+    "ccfi":    {"slug": "containerized-freight-index", "name": "ดัชนีระวางเรือ CCFI",  "unit": "Points"},
 }
 
-TE_URL = "https://tradingeconomics.com/commodities"
-TE_BDI_URL = "https://tradingeconomics.com/commodity/baltic"
+TE_PAGE_URL = "https://tradingeconomics.com/commodity/{slug}"
+# Trading Economics ไม่มี WCI แล้ว -> ดึงจากหน้าประกาศรายสัปดาห์ของ Drewry (ผู้จัดทำดัชนี)
+DREWRY_WCI_URL = (
+    "https://www.drewry.co.uk/supply-chain-advisors/supply-chain-expertise/"
+    "world-container-index-assessed-by-drewry"
+)
 TE_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -94,139 +103,142 @@ def _parse_pct_str(s: str) -> Optional[float]:
 # Data fetchers
 # ---------------------------------------------------------------------------
 
-def _fetch_te() -> dict[str, dict]:
-    """Scrape tradingeconomics.com/commodities for all TE_COMMODITIES in one request."""
-    if _is_fresh("te"):
-        return _cache["te"]["data"]
-
-    result: dict[str, dict] = {}
-    try:
-        r = requests.get(TE_URL, headers=TE_HEADERS, timeout=15)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-
-        for table in soup.find_all("table"):
-            for row in table.find_all("tr"):
-                cells = [td.get_text(strip=True) for td in row.find_all(["th", "td"])]
-                if len(cells) < 6:
-                    continue
-                name_cell = cells[0]
-                name_lower = name_cell.lower()
-
-                for key, cfg in TE_COMMODITIES.items():
-                    if key in result:
-                        continue
-                    kw = cfg["keyword"].lower()
-                    hit = name_lower.startswith(kw) if cfg["exact_start"] else kw in name_lower
-                    if not hit:
-                        continue
-
-                    try:
-                        price = float(cells[1].replace(",", ""))
-                    except (ValueError, IndexError):
-                        price = None
-
-                    result[key] = {
-                        "key": key,
-                        "name": cfg["name"],
-                        "price": price,
-                        "change_day_pct": _pct(cells, 3),
-                        "change_week_pct": _pct(cells, 4),
-                        "change_month_pct": _pct(cells, 5),
-                        "unit": cfg.get("unit") or _parse_unit(name_cell),
-                        "date": cells[-1],
-                        "source": "Trading Economics",
-                        "updated_at": datetime.utcnow().isoformat() + "Z",
-                    }
-
-    except Exception as e:
-        for key, cfg in TE_COMMODITIES.items():
-            if key not in result:
-                result[key] = {
-                    "key": key, "name": cfg["name"],
-                    "error": str(e), "source": "Trading Economics",
-                }
-
-    _cache["te"] = {"ts": time.time(), "data": result}
-    return result
+_TE_DESC_RE = re.compile(
+    r"\b(?:to|at)\s+([\d,]+(?:\.\d+)?)\s+(.+?)\s+on\s+([A-Z][a-z]+ \d{1,2}, \d{4}),"
+    r"\s+(up|down)\s+([\d.]+)%\s+from the previous day",
+)
+_TE_MONTH_RE = re.compile(
+    r"Over the past month,.*?\bhas\s+(risen|fallen|increased|decreased|climbed|dropped|declined|gained|lost)"
+    r"\s+([\d.]+)%",
+)
+_NEG_WORDS = ("fallen", "decreased", "dropped", "declined", "lost", "fell", "slipped")
 
 
-def _fetch_bdi() -> dict:
-    """Scrape BDI (Baltic Dry Index) from tradingeconomics.com/commodity/baltic."""
-    if _is_fresh("bdi"):
-        return _cache["bdi"]["data"]
+def _fetch_te_page(key: str) -> dict:
+    """ดึงราคา 1 ตัวจากหน้า tradingeconomics.com/commodity/<slug> (อ่านจาก meta description)."""
+    cfg = TE_COMMODITIES[key]
+    cache_key = f"te:{key}"
+    if _is_fresh(cache_key):
+        return _cache[cache_key]["data"]
 
     try:
-        r = requests.get(TE_BDI_URL, headers=TE_HEADERS, timeout=15)
+        r = requests.get(TE_PAGE_URL.format(slug=cfg["slug"]), headers=TE_HEADERS, timeout=20)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
+        meta = soup.find("meta", attrs={"name": "description"})
+        desc = html.unescape(meta.get("content", "")) if meta else ""
 
-        # ราคาจาก JSON ใน script tag
-        price = None
-        for script in soup.find_all("script"):
-            text = script.string or ""
-            m = re.search(r'"last"\s*:\s*([0-9.]+)', text)
-            if m and "Baltic" in text:
-                price = float(m.group(1))
-                break
+        m = _TE_DESC_RE.search(desc)
+        if not m:
+            raise ValueError(f"รูปแบบหน้าเว็บเปลี่ยน อ่าน description ไม่ได้: {desc[:120]!r}")
 
-        # day% / month% จาก stats summary table ใน page text
-        page_text = soup.get_text()
-        lines = [l.strip() for l in page_text.splitlines() if l.strip()]
+        price = float(m.group(1).replace(",", ""))
+        day_pct = float(m.group(5)) * (-1 if m.group(4) == "down" else 1)
+        try:
+            date_str = datetime.strptime(m.group(3), "%B %d, %Y").strftime("%b/%d")
+        except ValueError:
+            date_str = m.group(3)
 
-        day_pct = month_pct = date_str = None
-        for i, line in enumerate(lines):
-            # หาบรรทัดที่มีตัวเลขราคา BDI แล้วดู context
-            if price and str(int(price)) in line.replace(",", "") and len(line) < 20:
-                # รูปแบบ: price / day_abs / day% / month% / year% / date
-                candidates = lines[i:i+6]
-                pct_vals = []
-                for c in candidates:
-                    if "%" in c:
-                        pct_vals.append(_parse_pct_str(c))
-                if len(pct_vals) >= 1:
-                    day_pct = pct_vals[0]
-                if len(pct_vals) >= 2:
-                    month_pct = pct_vals[1]
-                break
-
-        # fallback: ดึงจาก description text เช่น "down 1.63% from the previous day"
-        if day_pct is None:
-            m = re.search(r'(up|down)\s+([\d.]+)%\s+from the previous day', page_text, re.I)
-            if m:
-                sign = -1 if m.group(1).lower() == "down" else 1
-                day_pct = sign * float(m.group(2))
-
-        # หา date
-        m_date = re.search(r'on\s+([A-Z][a-z]+ \d+, \d{4})', page_text)
-        if m_date:
-            try:
-                dt = datetime.strptime(m_date.group(1), "%B %d, %Y")
-                date_str = dt.strftime("%b/%d")
-            except ValueError:
-                date_str = m_date.group(1)
+        mm = _TE_MONTH_RE.search(desc)
+        month_pct = None
+        if mm:
+            month_pct = float(mm.group(2)) * (-1 if mm.group(1) in _NEG_WORDS else 1)
 
         data = {
-            "key": "bdi",
-            "name": "ค่าระวางเรือ BDI (Baltic Dry Index)",
+            "key": key,
+            "name": cfg["name"],
             "price": price,
             "change_day_pct": day_pct,
-            "change_week_pct": None,  # TE individual page ไม่มี week%
+            "change_week_pct": None,  # หน้าเดี่ยวของ TE ไม่มี week%
             "change_month_pct": month_pct,
-            "unit": "Index Points",
+            "unit": cfg.get("unit") or m.group(2).strip(),
             "date": date_str,
             "source": "Trading Economics",
             "updated_at": datetime.utcnow().isoformat() + "Z",
         }
     except Exception as e:
-        data = {
-            "key": "bdi",
-            "name": "ค่าระวางเรือ BDI (Baltic Dry Index)",
-            "error": str(e),
-            "source": "Trading Economics",
-        }
+        data = {"key": key, "name": cfg["name"], "error": str(e), "source": "Trading Economics"}
 
-    _cache["bdi"] = {"ts": time.time(), "data": data}
+    _cache[cache_key] = {"ts": time.time(), "data": data}
+    return data
+
+
+def _fetch_te() -> dict[str, dict]:
+    """ดึงทุกตัวใน TE_COMMODITIES ทีละหน้า (เว้น 1 วินาทีระหว่างหน้า ไม่ยิงถี่)."""
+    result: dict[str, dict] = {}
+    fetched = False
+    for key in TE_COMMODITIES:
+        if not _is_fresh(f"te:{key}"):
+            if fetched:
+                time.sleep(1)
+            fetched = True
+        result[key] = _fetch_te_page(key)
+    return result
+
+
+_WCI_RE = re.compile(
+    r"World Container Index \(WCI\).{0,120}?\b"
+    r"(increased|decreased|rose|fell|declined|dropped|climbed|jumped|surged|slipped|grew)\s+"
+    r"(?:by\s+)?([\d.]+)%\s+to\s+(?:US)?\$([\d,]+(?:\.\d+)?)\s+per 40ft",
+    re.S,
+)
+_WCI_FLAT_RE = re.compile(
+    r"World Container Index \(WCI\).{0,160}?\b(?:remained|was)\s+(?:stable|unchanged|flat|steady)"
+    r"\s+at\s+(?:US)?\$([\d,]+(?:\.\d+)?)\s+per 40ft",
+    re.S,
+)
+_WCI_DATE_RE = re.compile(r"assessment for \w+,\s+(\d{1,2} [A-Z][a-z]{2,8} \d{4})")
+
+
+def _fetch_wci() -> dict:
+    """Drewry World Container Index (รายสัปดาห์ ประกาศทุกวันพฤหัส) จากหน้าเว็บของ Drewry."""
+    if _is_fresh("wci"):
+        return _cache["wci"]["data"]
+
+    name = "ค่าระวาง Container WCI"
+    try:
+        r = requests.get(DREWRY_WCI_URL, headers=TE_HEADERS, timeout=20)
+        r.raise_for_status()
+        text = BeautifulSoup(r.text, "html.parser").get_text(" ", strip=True)
+
+        m = _WCI_RE.search(text)
+        if m:
+            price = float(m.group(3).replace(",", ""))
+            week_pct = float(m.group(2)) * (-1 if m.group(1) in _NEG_WORDS else 1)
+        else:
+            mf = _WCI_FLAT_RE.search(text)
+            if not mf:
+                raise ValueError("รูปแบบหน้า Drewry เปลี่ยน หาประโยคค่า WCI ไม่เจอ")
+            price = float(mf.group(1).replace(",", ""))
+            week_pct = 0.0
+
+        date_str = None
+        md = _WCI_DATE_RE.search(text)
+        if md:
+            for fmt in ("%d %b %Y", "%d %B %Y"):
+                try:
+                    date_str = datetime.strptime(md.group(1), fmt).strftime("%b/%d")
+                    break
+                except ValueError:
+                    pass
+            date_str = date_str or md.group(1)
+
+        data = {
+            "key": "wci",
+            "name": name,
+            "price": price,
+            "change_day_pct": None,   # WCI เป็นดัชนีรายสัปดาห์
+            "change_week_pct": week_pct,
+            "change_month_pct": None,
+            "unit": "USD/40ft",
+            "date": date_str,
+            "source": "Drewry",
+            "updated_at": datetime.utcnow().isoformat() + "Z",
+        }
+    except Exception as e:
+        data = {"key": "wci", "name": name, "error": str(e), "source": "Drewry"}
+
+    _cache["wci"] = {"ts": time.time(), "data": data}
     return data
 
 
@@ -276,8 +288,8 @@ def _get_all() -> list[dict]:
     for key in COMMODITY_ORDER:
         if key == "btc":
             result.append(_fetch_btc())
-        elif key == "bdi":
-            result.append(_fetch_bdi())
+        elif key == "wci":
+            result.append(_fetch_wci())
         else:
             result.append(te.get(key, {"key": key, "error": "not found"}))
     return result
@@ -345,8 +357,8 @@ def get_commodity_price(key: str) -> str:
 
     if key == "btc":
         d = _fetch_btc()
-    elif key == "bdi":
-        d = _fetch_bdi()
+    elif key == "wci":
+        d = _fetch_wci()
     elif key in TE_COMMODITIES:
         d = _fetch_te().get(key, {"key": key, "error": "not found"})
     else:
